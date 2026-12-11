@@ -413,7 +413,7 @@ route('POST', '/api/register', (ctx) => {
   addMessage(
     group,
     admin || user,
-    '欢迎 ' + nick + ' 加入。称号和金币由官方账号发放，有问题可以直接私信官方。',
+    '欢迎 ' + nick + ' 加入。称号和金币由玄谈官方发放，有问题可以直接私信我。',
     'system'
   );
 
@@ -665,7 +665,7 @@ const server = http.createServer(async (req, res) => {
 
 load();
 if (!findUserByName('admin')) {
-  const admin = createUser('admin', 'zhujun0909', '官方账号', '🛡️', 4);
+  const admin = createUser('admin', 'zhujun0909', '玄谈官方', '👑', 2);
   admin.isAdmin = true;
   admin.title = '官方';
   admin.coins = 999999;
