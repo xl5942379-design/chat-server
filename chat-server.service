@@ -1,0 +1,19 @@
+[Unit]
+Description=Xuantan chat server
+After=network.target
+
+[Service]
+Type=simple
+User=www-data
+Group=www-data
+WorkingDirectory=/opt/chat-server
+Environment=PORT=3000
+Environment=DATA_DIR=/opt/chat-server/data
+ExecStart=/usr/bin/node /opt/chat-server/index.js
+Restart=always
+RestartSec=3
+StandardOutput=append:/var/log/chat-server.log
+StandardError=append:/var/log/chat-server.log
+
+[Install]
+WantedBy=multi-user.target

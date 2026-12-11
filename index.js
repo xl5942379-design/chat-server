@@ -1,9 +1,12 @@
 /**
- * 聊天服务器 —— 注册/登录、私信、群聊、称号、金币。
+ * 玄谈 · 聊天服务器
  *
- * 纯 Node 实现，不需要 npm install，任何能跑 Node 18+ 的机器都能启动：
- *     node index.js
- * 端口用环境变量 PORT（默认 3000），数据存 ./data.json（可用 DATA_FILE 指定）。
+ * 纯 Node 实现，零第三方依赖。需要 Node 18+。
+ *   node index.js
+ *
+ * 环境变量：
+ *   PORT      监听端口，默认 3000
+ *   DATA_DIR  数据目录，默认 ./data（data.json + files/ 都放这里）
  *
  * 官方账号首次启动自动创建：admin / zhujun0909
  */
@@ -14,7 +17,17 @@ const path = require('path');
 const { makeCaptcha } = require('./captcha');
 
 const PORT = Number(process.env.PORT || 3000);
-const DATA_FILE = process.env.DATA_FILE || path.join(__dirname, 'data.json');
+const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
+const DATA_FILE = path.join(DATA_DIR, 'data.json');
+const FILES_DIR = path.join(DATA_DIR, 'files');
+
+fs.mkdirSync(FILES_DIR, { recursive: true });
+
+// 体积上限
+const MAX_BODY = 4 * 1024 * 1024;        // 整个请求体
+const MAX_IMAGE = 300 * 1024;            // 聊天图片（客户端压到 80KB）
+const MAX_AVATAR = 200 * 1024;           // 头像（客户端压到 120KB）
+const MAX_FILE = 1024 * 1024;            // 普通文件 1MB
 
 // ---------------------------------------------------------------- 数据
 
@@ -55,9 +68,7 @@ function save() {
 
 const uid = () => crypto.randomBytes(8).toString('hex');
 const now = () => Date.now();
-
-const hashPassword = (password, salt) =>
-  crypto.scryptSync(password, salt, 32).toString('hex');
+const hashPassword = (password, salt) => crypto.scryptSync(password, salt, 32).toString('hex');
 
 function pub(user) {
   if (!user) return null;
@@ -65,8 +76,8 @@ function pub(user) {
     id: user.id,
     username: user.username,
     nickname: user.nickname,
-    avatar: user.avatar,
-    color: user.color,
+    avatar: user.avatar || '',
+    color: user.color || 0,
     title: user.title || '',
     coins: user.coins || 0,
     isAdmin: !!user.isAdmin,
@@ -86,7 +97,7 @@ function createUser(username, password, nickname, avatar, color) {
     salt,
     pass: hashPassword(password, salt),
     nickname,
-    avatar,
+    avatar: avatar || '',
     color: color || 0,
     title: '',
     coins: 0,
@@ -97,22 +108,59 @@ function createUser(username, password, nickname, avatar, color) {
   return user;
 }
 
+// ---------------------------------------------------------------- 文件
+
+const MIME_EXT = {
+  'image/jpeg': '.jpg',
+  'image/png': '.png',
+  'image/gif': '.gif',
+  'image/webp': '.webp',
+  'application/pdf': '.pdf',
+  'text/plain': '.txt',
+  'application/zip': '.zip',
+  'application/msword': '.doc',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': '.docx',
+  'application/vnd.ms-excel': '.xls',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': '.xlsx',
+  'application/vnd.ms-powerpoint': '.ppt',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation': '.pptx',
+  'audio/mpeg': '.mp3',
+  'audio/mp4': '.m4a',
+  'video/mp4': '.mp4',
+};
+
+const EXT_MIME = {};
+Object.keys(MIME_EXT).forEach((m) => { EXT_MIME[MIME_EXT[m]] = m; });
+EXT_MIME['.jpeg'] = 'image/jpeg';
+EXT_MIME['.heic'] = 'image/heic';
+EXT_MIME['.mov'] = 'video/quicktime';
+EXT_MIME['.bin'] = 'application/octet-stream';
+
+function extFor(mime, name) {
+  if (MIME_EXT[mime]) return MIME_EXT[mime];
+  const ext = path.extname(String(name || '')).toLowerCase();
+  if (ext && EXT_MIME[ext]) return ext;
+  return '.bin';
+}
+
+function saveFile(base64, mime, originalName) {
+  const buffer = Buffer.from(base64, 'base64');
+  const name = uid() + extFor(mime, originalName);
+  fs.writeFileSync(path.join(FILES_DIR, name), buffer);
+  return { name, size: buffer.length, url: '/files/' + name };
+}
+
+// ---------------------------------------------------------------- 会话
+
 function directConversation(a, b) {
   const found = Object.values(db.conversations).find(
-    (c) =>
-      c.kind === 'private' &&
-      c.memberIds.length === 2 &&
-      c.memberIds.includes(a) &&
-      c.memberIds.includes(b)
+    (c) => c.kind === 'private' && c.memberIds.length === 2 &&
+      c.memberIds.includes(a) && c.memberIds.includes(b)
   );
   if (found) return found;
   const conv = {
-    id: uid(),
-    kind: 'private',
-    name: '',
-    ownerId: a,
-    memberIds: [a, b],
-    createdAt: now(),
+    id: uid(), kind: 'private', name: '', ownerId: a,
+    memberIds: [a, b], createdAt: now(),
   };
   db.conversations[conv.id] = conv;
   db.messages[conv.id] = [];
@@ -125,13 +173,8 @@ function officialGroup() {
   if (group) return group;
   const admin = findUserByName('admin');
   group = {
-    id: uid(),
-    kind: 'group',
-    name: '官方公告',
-    avatar: '📢',
-    official: true,
-    ownerId: admin ? admin.id : '',
-    memberIds: admin ? [admin.id] : [],
+    id: uid(), kind: 'group', name: '官方公告', avatar: '', official: true,
+    ownerId: admin ? admin.id : '', memberIds: admin ? [admin.id] : [],
     createdAt: now(),
   };
   db.conversations[group.id] = group;
@@ -140,16 +183,20 @@ function officialGroup() {
   return group;
 }
 
-function addMessage(conv, sender, text, kind) {
+function addMessage(conv, sender, payload) {
   const message = {
     id: uid(),
     conversationId: conv.id,
     senderId: sender.id,
     senderName: sender.nickname,
-    senderAvatar: sender.avatar,
+    senderAvatar: sender.avatar || '',
     senderTitle: sender.title || '',
-    text,
-    kind: kind || 'text',
+    kind: payload.kind || 'text',
+    text: payload.text || '',
+    url: payload.url || '',
+    name: payload.name || '',
+    size: payload.size || 0,
+    deleted: false,
     createdAt: now(),
   };
   if (!db.messages[conv.id]) db.messages[conv.id] = [];
@@ -159,12 +206,11 @@ function addMessage(conv, sender, text, kind) {
   return message;
 }
 
-/** 官方给某人发一条系统消息（没有私聊就建一个）。 */
 function officialTell(user, text) {
   const admin = findUserByName('admin');
   if (!admin) return;
   const conv = directConversation(admin.id, user.id);
-  addMessage(conv, admin, text, 'system');
+  addMessage(conv, admin, { kind: 'system', text });
 }
 
 function convView(conv, viewerId) {
@@ -172,27 +218,29 @@ function convView(conv, viewerId) {
   const msgs = db.messages[conv.id] || [];
   const last = msgs[msgs.length - 1];
   let title = conv.name || '对话';
-  let avatar = conv.avatar || '👥';
+  let avatar = conv.avatar || '';
   if (conv.kind === 'private') {
     const other = members.find((m) => m.id !== viewerId) || members[0];
     title = other ? other.nickname : '对话';
-    avatar = other ? other.avatar : '👤';
+    avatar = other ? other.avatar : '';
+  }
+  let lastText = '';
+  if (last) {
+    if (last.deleted) lastText = '消息已删除';
+    else if (last.kind === 'image') lastText = '[图片]';
+    else if (last.kind === 'file') lastText = '[文件] ' + (last.name || '');
+    else lastText = last.text;
   }
   return {
-    id: conv.id,
-    kind: conv.kind,
-    title,
-    avatar,
-    members,
-    lastText: last ? last.text : '',
-    lastAt: last ? last.createdAt : conv.createdAt,
+    id: conv.id, kind: conv.kind, title, avatar, members,
+    lastText, lastAt: last ? last.createdAt : conv.createdAt,
   };
 }
 
-// ---------------------------------------------------------------- WebSocket（手写，不依赖 ws）
+// ---------------------------------------------------------------- WebSocket
 
 const GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
-const sockets = new Map(); // userId -> Set<{ socket }>
+const sockets = new Map();
 
 function sendFrame(client, text) {
   const payload = Buffer.from(text);
@@ -202,14 +250,10 @@ function sendFrame(client, text) {
     header = Buffer.from([0x81, len]);
   } else if (len < 65536) {
     header = Buffer.alloc(4);
-    header[0] = 0x81;
-    header[1] = 126;
-    header.writeUInt16BE(len, 2);
+    header[0] = 0x81; header[1] = 126; header.writeUInt16BE(len, 2);
   } else {
     header = Buffer.alloc(10);
-    header[0] = 0x81;
-    header[1] = 127;
-    header.writeBigUInt64BE(BigInt(len), 2);
+    header[0] = 0x81; header[1] = 127; header.writeBigUInt64BE(BigInt(len), 2);
   }
   if (client.socket.writable) client.socket.write(Buffer.concat([header, payload]));
 }
@@ -224,16 +268,11 @@ function broadcast(userIds, payload) {
 }
 
 function handleOpcode(client, opcode, payload) {
-  if (opcode === 0x8) {
-    client.socket.end();
-    return;
-  }
+  if (opcode === 0x8) { client.socket.end(); return; }
   if (opcode === 0x9) {
-    const pong = Buffer.from([0x8a, 0]);
-    if (client.socket.writable) client.socket.write(pong);
+    if (client.socket.writable) client.socket.write(Buffer.from([0x8a, 0]));
     return;
   }
-  // 文本帧：目前客户端不需要发东西，收到 ping 文本就回 pong
   if (opcode === 0x1) {
     const text = payload.toString('utf8');
     if (text === 'ping') sendFrame(client, JSON.stringify({ type: 'pong' }));
@@ -251,12 +290,10 @@ function parseFrames(client, chunk) {
     let offset = 2;
     if (len === 126) {
       if (buf.length < 4) return;
-      len = buf.readUInt16BE(2);
-      offset = 4;
+      len = buf.readUInt16BE(2); offset = 4;
     } else if (len === 127) {
       if (buf.length < 10) return;
-      len = Number(buf.readBigUInt64BE(2));
-      offset = 10;
+      len = Number(buf.readBigUInt64BE(2)); offset = 10;
     }
     const maskLen = masked ? 4 : 0;
     if (buf.length < offset + maskLen + len) return;
@@ -286,7 +323,6 @@ function limited(key, max, windowMs) {
 // ---------------------------------------------------------------- 路由
 
 const routes = [];
-
 function route(method, pattern, handler, opts) {
   routes.push({
     method,
@@ -307,10 +343,7 @@ function matchRoute(method, pathname) {
     for (let i = 0; i < r.parts.length; i++) {
       const p = r.parts[i];
       if (p.startsWith(':')) params[p.slice(1)] = decodeURIComponent(parts[i]);
-      else if (p !== parts[i]) {
-        ok = false;
-        break;
-      }
+      else if (p !== parts[i]) { ok = false; break; }
     }
     if (ok) return { route: r, params };
   }
@@ -334,20 +367,13 @@ function readBody(req) {
     const chunks = [];
     req.on('data', (c) => {
       size += c.length;
-      if (size > 256 * 1024) {
-        reject(new Error('body too large'));
-        req.destroy();
-        return;
-      }
+      if (size > MAX_BODY) { reject(new Error('too large')); req.destroy(); return; }
       chunks.push(c);
     });
     req.on('end', () => {
       if (!chunks.length) return resolve({});
-      try {
-        resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
-      } catch (e) {
-        reject(new Error('bad json'));
-      }
+      try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))); }
+      catch (e) { reject(new Error('bad json')); }
     });
     req.on('error', reject);
   });
@@ -361,7 +387,7 @@ function clientIp(req) {
 
 // ---------------------------------------------------------------- 接口
 
-route('GET', '/api/health', (ctx) => ({ body: { ok: true, name: 'chat-server', time: now() } }));
+route('GET', '/api/health', () => ({ body: { ok: true, name: 'chat-server', time: now() } }));
 
 route('POST', '/api/captcha', (ctx) => {
   if (limited('captcha:' + ctx.ip, 30, 60 * 1000)) {
@@ -384,9 +410,8 @@ route('POST', '/api/register', (ctx) => {
   const nick = String(b.nickname || '').trim() || uname;
 
   const cap = db.captchas[b.captchaId];
-  if (!cap) return { status: 400, body: { error: '验证码已过期，点一下图片换一张' } };
-  if (cap.exp < now()) {
-    delete db.captchas[b.captchaId];
+  if (!cap || cap.exp < now()) {
+    if (b.captchaId) delete db.captchas[b.captchaId];
     return { status: 400, body: { error: '验证码已过期，点一下图片换一张' } };
   }
   if (String(b.captcha || '').trim() !== cap.code) {
@@ -401,7 +426,7 @@ route('POST', '/api/register', (ctx) => {
 
   delete db.captchas[b.captchaId];
 
-  const user = createUser(uname, pass, nick, String(b.avatar || '🐱').slice(0, 8), Number(b.color) || 0);
+  const user = createUser(uname, pass, nick, '', Number(b.color) || 0);
   const group = officialGroup();
   if (!group.memberIds.includes(user.id)) group.memberIds.push(user.id);
 
@@ -410,12 +435,10 @@ route('POST', '/api/register', (ctx) => {
   save();
 
   const admin = findUserByName('admin');
-  addMessage(
-    group,
-    admin || user,
-    '欢迎 ' + nick + ' 加入。称号和金币由玄谈官方发放，有问题可以直接私信我。',
-    'system'
-  );
+  addMessage(group, admin || user, {
+    kind: 'system',
+    text: '欢迎 ' + nick + ' 加入。称号和金币由玄谈官方发放，有问题可以直接私信。',
+  });
 
   return { body: { token, user: pub(user) } };
 });
@@ -434,7 +457,7 @@ route('POST', '/api/login', (ctx) => {
     return { status: 400, body: { error: '用户名或密码不对' } };
   }
   const token = crypto.randomBytes(24).toString('hex');
-  db.tokens[token] = user.id;
+  db.tokens[token] = user.id;   // token 不过期，服务端不重启就一直有效
   save();
   return { body: { token, user: pub(user) } };
 });
@@ -454,18 +477,24 @@ route('PATCH', '/api/me', (ctx) => {
     if (!nick || nick.length > 12) return { status: 400, body: { error: '昵称要 1-12 个字' } };
     ctx.user.nickname = nick;
   }
-  if (b.avatar !== undefined) ctx.user.avatar = String(b.avatar).slice(0, 8);
+  if (b.avatarData) {
+    const buf = Buffer.from(String(b.avatarData), 'base64');
+    if (buf.length > MAX_AVATAR) {
+      return { status: 400, body: { error: '头像压缩后还是超过 120KB' } };
+    }
+    const saved = saveFile(String(b.avatarData), String(b.avatarMime || 'image/jpeg'), 'avatar.jpg');
+    ctx.user.avatar = saved.url;
+  }
   if (b.color !== undefined) ctx.user.color = Number(b.color) || 0;
   save();
+  broadcast([ctx.user.id], { type: 'user', user: pub(ctx.user) });
   return { body: pub(ctx.user) };
 }, { auth: true });
 
 route('POST', '/api/password', (ctx) => {
   const b = ctx.body || {};
   const oldHash = hashPassword(String(b.oldPassword || ''), ctx.user.salt);
-  if (oldHash !== ctx.user.pass) {
-    return { status: 400, body: { error: '原密码不对' } };
-  }
+  if (oldHash !== ctx.user.pass) return { status: 400, body: { error: '原密码不对' } };
   const np = String(b.newPassword || '');
   if (np.length < 6) return { status: 400, body: { error: '新密码至少 6 位' } };
   ctx.user.salt = crypto.randomBytes(16).toString('hex');
@@ -513,17 +542,12 @@ route('POST', '/api/conversations/group', (ctx) => {
   });
   if (ids.size < 2) return { status: 400, body: { error: '至少选一个成员' } };
   const conv = {
-    id: uid(),
-    kind: 'group',
-    name: groupName,
-    avatar: String(b.avatar || '👥').slice(0, 8),
-    ownerId: ctx.user.id,
-    memberIds: Array.from(ids),
-    createdAt: now(),
+    id: uid(), kind: 'group', name: groupName, avatar: '',
+    ownerId: ctx.user.id, memberIds: Array.from(ids), createdAt: now(),
   };
   db.conversations[conv.id] = conv;
   db.messages[conv.id] = [];
-  addMessage(conv, ctx.user, ctx.user.nickname + ' 创建了群聊「' + groupName + '」', 'system');
+  addMessage(conv, ctx.user, { kind: 'system', text: ctx.user.nickname + ' 创建了群聊「' + groupName + '」' });
   return { body: convView(conv, ctx.user.id) };
 }, { auth: true });
 
@@ -533,8 +557,7 @@ route('POST', '/api/conversations/:id/members', (ctx) => {
     return { status: 404, body: { error: '会话不存在' } };
   }
   if (conv.kind !== 'group') return { status: 400, body: { error: '私聊不能加人' } };
-  const ids = Array.isArray((ctx.body || {}).memberIds) ? ctx.body.memberIds : [];
-  ids.forEach((id) => {
+  (Array.isArray((ctx.body || {}).memberIds) ? ctx.body.memberIds : []).forEach((id) => {
     if (db.users[id] && !conv.memberIds.includes(id)) conv.memberIds.push(id);
   });
   save();
@@ -546,7 +569,7 @@ route('GET', '/api/conversations/:id/messages', (ctx) => {
   if (!conv || !conv.memberIds.includes(ctx.user.id)) {
     return { status: 404, body: { error: '会话不存在' } };
   }
-  return { body: (db.messages[conv.id] || []).slice(-200) };
+  return { body: (db.messages[conv.id] || []).slice(-300) };
 }, { auth: true });
 
 route('POST', '/api/conversations/:id/messages', (ctx) => {
@@ -554,10 +577,54 @@ route('POST', '/api/conversations/:id/messages', (ctx) => {
   if (!conv || !conv.memberIds.includes(ctx.user.id)) {
     return { status: 403, body: { error: '你不在这个会话里' } };
   }
-  const text = String((ctx.body || {}).text || '').trim();
-  if (!text) return { status: 400, body: { error: '消息不能为空' } };
-  if (text.length > 2000) return { status: 400, body: { error: '消息太长了' } };
-  return { body: addMessage(conv, ctx.user, text, 'text') };
+  const b = ctx.body || {};
+  const kind = String(b.kind || 'text');
+  const text = String(b.text || '').trim();
+  if (kind === 'text' || kind === 'system') {
+    if (!text) return { status: 400, body: { error: '消息不能为空' } };
+    if (text.length > 2000) return { status: 400, body: { error: '消息太长了' } };
+    return { body: addMessage(conv, ctx.user, { kind: 'text', text }) };
+  }
+  if (kind === 'image') {
+    if (!b.data) return { status: 400, body: { error: '没有收到图片' } };
+    const size = Buffer.byteLength(String(b.data), 'base64');
+    if (size > MAX_IMAGE) return { status: 400, body: { error: '图片太大了，客户端应该先压缩到 80KB' } };
+    const saved = saveFile(String(b.data), String(b.mime || 'image/jpeg'), 'image.jpg');
+    return { body: addMessage(conv, ctx.user, { kind: 'image', url: saved.url, size: saved.size, text: text }) };
+  }
+  if (kind === 'file') {
+    if (!b.data) return { status: 400, body: { error: '没有收到文件' } };
+    const size = Number(b.size) || Buffer.byteLength(String(b.data), 'base64');
+    if (size > MAX_FILE) return { status: 400, body: { error: '文件不能超过 1MB' } };
+    const saved = saveFile(String(b.data), String(b.mime || 'application/octet-stream'), String(b.name || 'file'));
+    return { body: addMessage(conv, ctx.user, { kind: 'file', url: saved.url, name: String(b.name || '文件').slice(0, 80), size: saved.size }) };
+  }
+  return { status: 400, body: { error: '不支持的消息类型' } };
+}, { auth: true });
+
+// 双向删除：发送者或官方可以撤回，双方都看不到原文
+route('POST', '/api/messages/:id/delete', (ctx) => {
+  const messageId = ctx.params.id;
+  let conv = null;
+  let message = null;
+  for (const c of Object.values(db.conversations)) {
+    if (!c.memberIds.includes(ctx.user.id)) continue;
+    const list = db.messages[c.id] || [];
+    const found = list.find((m) => m.id === messageId);
+    if (found) { conv = c; message = found; break; }
+  }
+  if (!message) return { status: 404, body: { error: '消息不存在' } };
+  if (message.senderId !== ctx.user.id && !ctx.user.isAdmin) {
+    return { status: 403, body: { error: '只能删除自己发的消息' } };
+  }
+  message.deleted = true;
+  message.text = '';
+  message.url = '';
+  message.name = '';
+  message.size = 0;
+  save();
+  broadcast(conv.memberIds, { type: 'deleted', conversationId: conv.id, messageId });
+  return { body: message };
 }, { auth: true });
 
 // 官方：称号与金币
@@ -593,15 +660,35 @@ route('POST', '/api/admin/coins', (ctx) => {
   if (!delta) return { status: 400, body: { error: '数量不能是 0' } };
   user.coins = Math.max(0, (user.coins || 0) + delta);
   save();
-  const verb = delta > 0
-    ? '发放了 ' + delta + ' 金币'
-    : '收回了 ' + Math.abs(delta) + ' 金币';
+  const verb = delta > 0 ? '发放了 ' + delta + ' 金币' : '收回了 ' + Math.abs(delta) + ' 金币';
   officialTell(user, '官方给你' + verb + '，当前余额 ' + user.coins);
   broadcast([user.id], { type: 'user', user: pub(user) });
   return { body: pub(user) };
 }, { auth: true, admin: true });
 
 // ---------------------------------------------------------------- HTTP
+
+function serveFile(req, res, name) {
+  if (!/^[a-zA-Z0-9_.-]+$/.test(name)) {
+    sendJson(res, 400, { error: '文件名不对' });
+    return;
+  }
+  const filePath = path.join(FILES_DIR, name);
+  if (!filePath.startsWith(FILES_DIR) || !fs.existsSync(filePath)) {
+    sendJson(res, 404, { error: '文件不存在' });
+    return;
+  }
+  const ext = path.extname(name).toLowerCase();
+  const mime = EXT_MIME[ext] || 'application/octet-stream';
+  const stat = fs.statSync(filePath);
+  res.writeHead(200, {
+    'Content-Type': mime,
+    'Content-Length': stat.size,
+    'Cache-Control': 'public, max-age=31536000, immutable',
+    'Access-Control-Allow-Origin': '*',
+  });
+  fs.createReadStream(filePath).pipe(res);
+}
 
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost');
@@ -616,6 +703,12 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  // 静态文件
+  if (req.method === 'GET' && url.pathname.startsWith('/files/')) {
+    serveFile(req, res, url.pathname.slice('/files/'.length));
+    return;
+  }
+
   const found = matchRoute(req.method, url.pathname);
   if (!found) {
     sendJson(res, 404, { error: '没有这个接口' });
@@ -623,14 +716,8 @@ const server = http.createServer(async (req, res) => {
   }
 
   const ctx = {
-    req,
-    res,
-    params: found.params,
-    query: url.searchParams,
-    ip: clientIp(req),
-    body: {},
-    user: null,
-    token: '',
+    req, res, params: found.params, query: url.searchParams,
+    ip: clientIp(req), body: {}, user: null, token: '',
   };
 
   try {
@@ -641,10 +728,7 @@ const server = http.createServer(async (req, res) => {
       ctx.token = header.startsWith('Bearer ') ? header.slice(7) : '';
       const userId = db.tokens[ctx.token];
       const user = userId ? db.users[userId] : null;
-      if (!user) {
-        sendJson(res, 401, { error: '登录已失效，请重新登录' });
-        return;
-      }
+      if (!user) { sendJson(res, 401, { error: '登录已失效，请重新登录' }); return; }
       ctx.user = user;
     }
 
@@ -657,7 +741,7 @@ const server = http.createServer(async (req, res) => {
     sendJson(res, result.status || 200, result.body || {});
   } catch (e) {
     console.error('请求出错：', req.method, url.pathname, e.message);
-    sendJson(res, 500, { error: '服务器内部错误' });
+    sendJson(res, 500, { error: e.message === 'too large' ? '内容太大了' : '服务器内部错误' });
   }
 });
 
@@ -665,7 +749,7 @@ const server = http.createServer(async (req, res) => {
 
 load();
 if (!findUserByName('admin')) {
-  const admin = createUser('admin', 'zhujun0909', '玄谈官方', '👑', 2);
+  const admin = createUser('admin', 'zhujun0909', '玄谈官方', '', 2);
   admin.isAdmin = true;
   admin.title = '官方';
   admin.coins = 999999;
@@ -683,10 +767,7 @@ setInterval(() => {
 
 server.on('upgrade', (req, socket, head) => {
   const url = new URL(req.url, 'http://localhost');
-  if (url.pathname !== '/ws') {
-    socket.destroy();
-    return;
-  }
+  if (url.pathname !== '/ws') { socket.destroy(); return; }
   const token = url.searchParams.get('token') || '';
   const userId = db.tokens[token];
   if (!userId || !db.users[userId]) {
@@ -698,44 +779,31 @@ server.on('upgrade', (req, socket, head) => {
   const accept = crypto.createHash('sha1').update(key + GUID).digest('base64');
   socket.write(
     'HTTP/1.1 101 Switching Protocols\r\n' +
-      'Upgrade: websocket\r\n' +
-      'Connection: Upgrade\r\n' +
-      'Sec-WebSocket-Accept: ' + accept + '\r\n\r\n'
+    'Upgrade: websocket\r\n' +
+    'Connection: Upgrade\r\n' +
+    'Sec-WebSocket-Accept: ' + accept + '\r\n\r\n'
   );
-
   const client = { socket, userId, buf: null };
-
   if (!sockets.has(userId)) sockets.set(userId, new Set());
   sockets.get(userId).add(client);
-
   sendFrame(client, JSON.stringify({ type: 'ready' }));
-
   socket.on('data', (chunk) => {
-    try {
-      parseFrames(client, chunk);
-    } catch (e) {
-      console.error('ws 解析出错：', e.message);
-      socket.destroy();
-    }
+    try { parseFrames(client, chunk); }
+    catch (e) { console.error('ws 解析出错：', e.message); socket.destroy(); }
   });
   socket.on('error', () => {});
   socket.on('close', () => {
     const set = sockets.get(userId);
-    if (set) {
-      set.delete(client);
-      if (!set.size) sockets.delete(userId);
-    }
+    if (set) { set.delete(client); if (!set.size) sockets.delete(userId); }
   });
 });
 
 const heartbeat = setInterval(() => {
-  sockets.forEach((set) => {
-    set.forEach((client) => sendFrame(client, JSON.stringify({ type: 'ping' })));
-  });
+  sockets.forEach((set) => set.forEach((client) => sendFrame(client, JSON.stringify({ type: 'ping' }))));
 }, 30 * 1000);
 heartbeat.unref();
 
 server.listen(PORT, '0.0.0.0', () => {
-  console.log('聊天服务器已启动：http://0.0.0.0:' + PORT);
-  console.log('数据文件：' + DATA_FILE);
+  console.log('玄谈服务器已启动：http://0.0.0.0:' + PORT);
+  console.log('数据目录：' + DATA_DIR);
 });
