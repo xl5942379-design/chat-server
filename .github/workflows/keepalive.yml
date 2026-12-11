@@ -1,0 +1,26 @@
+name: Keep Server Awake
+
+# Render 免费实例 15 分钟没请求就会休眠，休眠重启后临时磁盘会被清空。
+# 每 5 分钟敲一次健康检查，让它保持在线，数据就不容易丢。
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping health endpoint
+        run: |
+          for i in 1 2 3; do
+            code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 90 https://chat-server-odam.onrender.com/api/health || true)
+            echo "attempt $i -> $code"
+            if [ "$code" = "200" ]; then
+              echo "server is awake"
+              exit 0
+            fi
+            sleep 20
+          done
+          echo "server did not respond"
+          exit 1
