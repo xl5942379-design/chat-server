@@ -1,0 +1,13 @@
+{
+  "name": "chat-server",
+  "version": "1.0.0",
+  "private": true,
+  "description": "聊天 App 的服务端：注册登录、私信、群聊、称号、金币（纯 Node，无依赖）",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
