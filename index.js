@@ -339,6 +339,27 @@ function limited(key, max, windowMs) {
   return arr.length > max;
 }
 
+// ---------------------------------------------------------------- 代理缓存
+
+const proxyCache = new Map();   // key -> { at, type, body, disposition }
+const CACHE_TTL = 10 * 60 * 1000;
+const CACHE_MAX = 150;
+
+function cacheGet(key) {
+  const hit = proxyCache.get(key);
+  if (!hit) return null;
+  if (Date.now() - hit.at > CACHE_TTL) { proxyCache.delete(key); return null; }
+  return hit;
+}
+
+function cachePut(key, value) {
+  if (proxyCache.size >= CACHE_MAX) {
+    const first = proxyCache.keys().next().value;
+    if (first) proxyCache.delete(first);
+  }
+  proxyCache.set(key, { ...value, at: Date.now() });
+}
+
 // ---------------------------------------------------------------- 路由
 
 const routes = [];
@@ -970,6 +991,22 @@ function proxyEncode(url, token) {
   return '/api/proxy?t=' + encodeURIComponent(token) + '&url=' + encodeURIComponent(url);
 }
 
+function transformHtml(html, base, token, opts) {
+  let out = html;
+  if (!opts.js) {
+    out = out.replace(/<script[\s\S]*?<\/script>/gi, '');
+    out = out.replace(/<noscript[\s\S]*?<\/noscript>/gi, '');
+    out = out.replace(/\son[a-z]+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, '');
+    out = out.replace(/<link[^>]+rel=["']?(?:preload|prefetch|dns-prefetch|preconnect)["']?[^>]*>/gi, '');
+  }
+  if (opts.noimg) {
+    out = out.replace(/<picture[\s\S]*?<\/picture>/gi, '');
+    out = out.replace(/<img[^>]*>/gi, '');
+    out = out.replace(/<svg[\s\S]*?<\/svg>/gi, '');
+  }
+  return absolutize(out, base, token);
+}
+
 function absolutize(html, base, token) {
   return html.replace(/(\b(?:href|src|action|poster)\s*=\s*)("([^"]*)"|'([^']*)'|([^\s>]+))/gi,
     (m, head, quoted, dq, sq, bare) => {
@@ -1002,6 +1039,8 @@ route('GET', '/api/proxy', async (ctx) => {
   const token = ctx.query.get('t') || '';
   if (!db.tokens[token]) return fail(401, '登录已失效，回 App 里重新登录再试');
 
+  const noimg = ctx.query.get('noimg') === '1';
+  const keepJs = ctx.query.get('js') === '1';
   const target = String(ctx.query.get('url') || '').trim();
   if (!target) return fail(400, '没有给地址');
   let parsed;
@@ -1009,8 +1048,24 @@ route('GET', '/api/proxy', async (ctx) => {
   if (!/^https?:$/.test(parsed.protocol)) return fail(400, '只支持 http / https');
   if (proxyBlocked(parsed.hostname)) return fail(403, '这个地址不允许访问');
 
+  const cacheKey = target + '|img:' + (noimg ? 0 : 1) + '|js:' + (keepJs ? 1 : 0);
+  const cached = cacheGet(cacheKey);
+  if (cached) {
+    const st = cached.status || 200;
+    const headers = {
+      'Content-Type': cached.type,
+      'Content-Length': cached.body.length,
+      'Cache-Control': cached.cacheControl || 'public, max-age=3600',
+      'Access-Control-Allow-Origin': '*',
+    };
+    if (cached.disposition) headers['Content-Disposition'] = cached.disposition;
+    res.writeHead(st, headers);
+    res.end(cached.body);
+    return { raw: true };
+  }
+
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 25000);
+  const timer = setTimeout(() => controller.abort(), 15000);
   let upstream;
   try {
     upstream = await fetch(parsed.toString(), {
@@ -1024,7 +1079,7 @@ route('GET', '/api/proxy', async (ctx) => {
     });
   } catch (e) {
     clearTimeout(timer);
-    return fail(502, e.name === 'AbortError' ? '对方网站太久没响应（25 秒）' : ('连不上对方网站：' + e.message));
+    return fail(502, e.name === 'AbortError' ? '对方网站 15 秒没响应，可能太远或太慢' : ('连不上对方网站：' + e.message));
   }
   clearTimeout(timer);
 
@@ -1043,7 +1098,7 @@ route('GET', '/api/proxy', async (ctx) => {
 
   const finalUrl = upstream.url || parsed.toString();
   if (isHtml) {
-    const html = absolutize(buf.toString('utf8'), finalUrl, token);
+    const html = transformHtml(buf.toString('utf8'), finalUrl, token, { noimg, js: keepJs });
     const out = Buffer.from(html, 'utf8');
     res.writeHead(upstream.status, {
       'Content-Type': 'text/html; charset=utf-8',
@@ -1052,6 +1107,12 @@ route('GET', '/api/proxy', async (ctx) => {
       'Access-Control-Allow-Origin': '*',
     });
     res.end(out);
+    cachePut(cacheKey, {
+      status: upstream.status,
+      type: 'text/html; charset=utf-8',
+      body: out,
+      cacheControl: 'no-store',
+    });
     return { raw: true };
   }
 
@@ -1067,8 +1128,16 @@ route('GET', '/api/proxy', async (ctx) => {
     const name = decodeURIComponent(parsed.pathname.split('/').pop() || 'download');
     headers['Content-Disposition'] = 'attachment; filename="' + name.replace(/["\\]/g, '') + '"';
   }
+  headers['Cache-Control'] = 'public, max-age=86400';
   res.writeHead(upstream.status, headers);
   res.end(buf);
+  cachePut(cacheKey, {
+    status: upstream.status,
+    type: headers['Content-Type'],
+    body: buf,
+    disposition: headers['Content-Disposition'] || '',
+    cacheControl: 'public, max-age=86400',
+  });
   return { raw: true };
 }, { auth: false });
 
