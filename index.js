@@ -23,11 +23,12 @@ const FILES_DIR = path.join(DATA_DIR, 'files');
 
 fs.mkdirSync(FILES_DIR, { recursive: true });
 
-// 体积上限
-const MAX_BODY = 4 * 1024 * 1024;        // 整个请求体
-const MAX_IMAGE = 300 * 1024;            // 聊天图片（客户端压到 80KB）
-const MAX_AVATAR = 200 * 1024;           // 头像（客户端压到 120KB）
-const MAX_FILE = 1024 * 1024;            // 普通文件 1MB
+// 体积上限（可用环境变量调，默认已经放得很宽）
+const MB = 1024 * 1024;
+const MAX_BODY = Number(process.env.MAX_BODY_MB || 160) * MB;   // 整个请求体
+const MAX_IMAGE = Number(process.env.MAX_IMAGE_MB || 25) * MB;  // 聊天图片
+const MAX_AVATAR = Number(process.env.MAX_AVATAR_MB || 6) * MB; // 头像
+const MAX_FILE = Number(process.env.MAX_FILE_MB || 100) * MB;   // 普通文件
 
 // ---------------------------------------------------------------- 数据
 
@@ -37,13 +38,15 @@ const db = {
   messages: {},
   tokens: {},
   captchas: {},
+  redpackets: {},
+  aiConfig: { token: '', model: 'deepseek-chat', baseUrl: 'https://api.deepseek.com' },
 };
 
 function load() {
   try {
     if (!fs.existsSync(DATA_FILE)) return;
     const raw = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'));
-    ['users', 'conversations', 'messages', 'tokens', 'captchas'].forEach((k) => {
+    ['users', 'conversations', 'messages', 'tokens', 'captchas', 'redpackets'].forEach((k) => {
       if (raw[k]) db[k] = raw[k];
     });
   } catch (e) {
@@ -81,6 +84,9 @@ function pub(user) {
     title: user.title || '',
     coins: user.coins || 0,
     isAdmin: !!user.isAdmin,
+    items: Array.isArray(user.items) ? user.items : [],
+    hasPayPass: !!user.payPass,
+    aiReady: !!user.aiReady,
   };
 }
 
@@ -102,6 +108,9 @@ function createUser(username, password, nickname, avatar, color) {
     title: '',
     coins: 0,
     isAdmin: false,
+    items: [],
+    paySalt: '',
+    payPass: '',
     createdAt: now(),
   };
   db.users[user.id] = user;
@@ -196,6 +205,16 @@ function addMessage(conv, sender, payload) {
     url: payload.url || '',
     name: payload.name || '',
     size: payload.size || 0,
+    amount: payload.amount || 0,
+    toUserId: payload.toUserId || '',
+    toName: payload.toName || '',
+    packetId: payload.packetId || '',
+    packetTotal: payload.packetTotal || 0,
+    packetCount: payload.packetCount || 0,
+    packetClaimed: payload.packetClaimed || 0,
+    packetTarget: payload.packetTarget || '',
+    packetTargetId: payload.packetTargetId || '',
+    packetClaimedBy: payload.packetClaimedBy || [],
     deleted: false,
     createdAt: now(),
   };
@@ -666,6 +685,272 @@ route('POST', '/api/admin/coins', (ctx) => {
   return { body: pub(user) };
 }, { auth: true, admin: true });
 
+// ---------------------------------------------------------------- 支付密码 / 转账
+
+route('POST', '/api/paypass', (ctx) => {
+  const pass = String((ctx.body || {}).pass || '');
+  if (!/^\d{6}$/.test(pass)) return { status: 400, body: { error: '支付密码要 6 位数字' } };
+  const salt = crypto.randomBytes(16).toString('hex');
+  ctx.user.paySalt = salt;
+  ctx.user.payPass = hashPassword(pass, salt);
+  save();
+  return { body: { ok: true, user: pub(ctx.user) } };
+}, { auth: true });
+
+function checkPayPass(user, pass) {
+  if (!user.payPass) return '先设置支付密码';
+  if (hashPassword(String(pass || ''), user.paySalt) !== user.payPass) return '支付密码不对';
+  return '';
+}
+
+// 私信转账：金币从我转给对方，扣支付密码
+route('POST', '/api/transfer', (ctx) => {
+  const b = ctx.body || {};
+  const amount = Math.round(Number(b.amount) || 0);
+  const to = db.users[String(b.toUserId || '')];
+  if (!to) return { status: 404, body: { error: '找不到这个用户' } };
+  if (to.id === ctx.user.id) return { status: 400, body: { error: '不能转给自己' } };
+  if (amount <= 0) return { status: 400, body: { error: '金额要大于 0' } };
+  const bad = checkPayPass(ctx.user, b.pass);
+  if (bad) return { status: 400, body: { error: bad } };
+  if ((ctx.user.coins || 0) < amount) {
+    return { status: 400, body: { error: '金币不够，当前 ' + (ctx.user.coins || 0) } };
+  }
+  ctx.user.coins -= amount;
+  to.coins = (to.coins || 0) + amount;
+  const conv = directConversation(ctx.user.id, to.id);
+  const message = addMessage(conv, ctx.user, {
+    kind: 'transfer', amount, toUserId: to.id, toName: to.nickname,
+    text: '转账 ' + amount + ' 金币',
+  });
+  save();
+  broadcast([to.id], { type: 'user', user: pub(to) });
+  broadcast([ctx.user.id], { type: 'user', user: pub(ctx.user) });
+  return { body: { message, me: pub(ctx.user), to: pub(to) } };
+}, { auth: true });
+
+// ---------------------------------------------------------------- 红包
+
+route('POST', '/api/conversations/:id/redpacket', (ctx) => {
+  const conv = db.conversations[ctx.params.id];
+  if (!conv || !conv.memberIds.includes(ctx.user.id)) {
+    return { status: 403, body: { error: '你不在这个会话里' } };
+  }
+  const b = ctx.body || {};
+  let total = Math.round(Number(b.total) || 0);
+  let count = Math.round(Number(b.count) || 0);
+  const targetId = String(b.targetUserId || '');
+  let target = null;
+  if (targetId) {
+    target = db.users[targetId];
+    if (!target || !conv.memberIds.includes(targetId)) {
+      return { status: 400, body: { error: '这个人不在会话里' } };
+    }
+    count = 1;
+  }
+  if (total <= 0) return { status: 400, body: { error: '总金额要大于 0' } };
+  if (count < 1) return { status: 400, body: { error: '份数至少 1 份' } };
+  if (total < count) return { status: 400, body: { error: '每份至少 1 金币' } };
+  if ((ctx.user.coins || 0) < total) {
+    return { status: 400, body: { error: '金币不够，当前 ' + (ctx.user.coins || 0) } };
+  }
+  ctx.user.coins -= total;
+  const packet = {
+    id: uid(), convId: conv.id, senderId: ctx.user.id,
+    total, count, targetUserId: target ? target.id : '',
+    claimed: [], messageId: '', createdAt: now(),
+  };
+  const message = addMessage(conv, ctx.user, {
+    kind: 'redpacket',
+    text: target ? ('发给 ' + target.nickname + ' 的红包') : '拼手气红包',
+    packetId: packet.id, packetTotal: total, packetCount: count, packetClaimed: 0,
+    packetTarget: target ? target.nickname : '', packetTargetId: target ? target.id : '',
+  });
+  packet.messageId = message.id;
+  db.redpackets[packet.id] = packet;
+  save();
+  broadcast([ctx.user.id], { type: 'user', user: pub(ctx.user) });
+  return { body: { message, me: pub(ctx.user) } };
+}, { auth: true });
+
+route('POST', '/api/redpackets/:id/claim', (ctx) => {
+  const packet = db.redpackets[ctx.params.id];
+  if (!packet) return { status: 404, body: { error: '红包不存在' } };
+  const conv = db.conversations[packet.convId];
+  if (!conv || !conv.memberIds.includes(ctx.user.id)) {
+    return { status: 403, body: { error: '你不在这个会话里' } };
+  }
+  if (packet.targetUserId && packet.targetUserId !== ctx.user.id) {
+    return { status: 403, body: { error: '这个红包是发给别人的' } };
+  }
+  if (packet.claimed.some((c) => c.userId === ctx.user.id)) {
+    return { status: 400, body: { error: '你已经领过了' } };
+  }
+  if (packet.claimed.length >= packet.count) {
+    return { status: 400, body: { error: '红包已经领完了' } };
+  }
+  const left = packet.count - packet.claimed.length;
+  const gotSoFar = packet.claimed.reduce((sum, c) => sum + c.amount, 0);
+  const share = left === 1 ? packet.total - gotSoFar : Math.floor(packet.total / packet.count);
+  packet.claimed.push({
+    userId: ctx.user.id, nickname: ctx.user.nickname, amount: share, at: now(),
+  });
+  ctx.user.coins = (ctx.user.coins || 0) + share;
+  const list = db.messages[conv.id] || [];
+  const msg = list.find((m) => m.id === packet.messageId);
+  if (msg) {
+    msg.packetClaimed = packet.claimed.length;
+    msg.packetClaimedBy = packet.claimed.map((c) => c.userId);
+  }
+  save();
+  if (msg) broadcast(conv.memberIds, { type: 'message_update', conversationId: conv.id, message: msg });
+  broadcast([ctx.user.id], { type: 'user', user: pub(ctx.user) });
+  return {
+    body: {
+      amount: share, coins: ctx.user.coins || 0,
+      claimed: packet.claimed.length, count: packet.count,
+      message: msg || null,
+    },
+  };
+}, { auth: true });
+
+// ---------------------------------------------------------------- 商店
+
+const SHOP = [
+  { id: 'title_newbie', type: 'title', value: '新人', name: '称号 · 新人', desc: '低调起步', price: 200 },
+  { id: 'title_active', type: 'title', value: '活跃', name: '称号 · 活跃', desc: '常在线的意思', price: 800 },
+  { id: 'title_vip', type: 'title', value: '贵宾', name: '称号 · 贵宾', desc: '金色徽章挂在名字旁', price: 2000 },
+  { id: 'title_elder', type: 'title', value: '元老', name: '称号 · 元老', desc: '老资格', price: 5000 },
+  { id: 'title_boss', type: 'title', value: '大佬', name: '称号 · 大佬', desc: '一看就不好惹', price: 12000 },
+  { id: 'title_gold', type: 'title', value: '黄金会员', name: '称号 · 黄金会员', desc: '黑金最靓的那个', price: 30000 },
+  {
+    id: 'ai_chat', type: 'unlock', name: 'AI 助手', desc: '兑换后通讯录里出现 AI 助手，可以随便聊',
+    price: 6000,
+  },
+  {
+    id: 'ai_code', type: 'unlock', name: 'AI 写代码', desc: '让 AI 助手帮你写代码、改代码',
+    price: 20000, requires: 'ai_chat',
+  },
+];
+
+route('GET', '/api/shop', (ctx) => {
+  const items = (ctx.user.items || []);
+  return {
+    body: {
+      coins: ctx.user.coins || 0,
+      items: SHOP.map((it) => ({ ...it, owned: items.includes(it.id) })),
+    },
+  };
+}, { auth: true });
+
+route('POST', '/api/shop/buy', (ctx) => {
+  const id = String((ctx.body || {}).itemId || '');
+  const item = SHOP.find((x) => x.id === id);
+  if (!item) return { status: 404, body: { error: '没有这个商品' } };
+  const items = ctx.user.items || (ctx.user.items = []);
+  if (items.includes(item.id)) return { status: 400, body: { error: '你已经有了' } };
+  if (item.type === 'title' && ctx.user.title === item.value) {
+    return { status: 400, body: { error: '你现在挂的就是这个称号' } };
+  }
+  if (item.requires && !items.includes(item.requires)) {
+    return { status: 400, body: { error: '得先兑换 AI 助手' } };
+  }
+  if ((ctx.user.coins || 0) < item.price) {
+    return { status: 400, body: { error: '金币不够，还差 ' + (item.price - (ctx.user.coins || 0)) } };
+  }
+  ctx.user.coins -= item.price;
+  if (item.type === 'title') {
+    ctx.user.title = item.value;
+  } else {
+    items.push(item.id);
+  }
+  save();
+  broadcast([ctx.user.id], { type: 'user', user: pub(ctx.user) });
+  return { body: { ok: true, user: pub(ctx.user) } };
+}, { auth: true });
+
+// ---------------------------------------------------------------- AI（DeepSeek）
+
+route('GET', '/api/ai/status', (ctx) => ({
+  body: {
+    enabled: !!db.aiConfig.token,
+    model: db.aiConfig.model || 'deepseek-chat',
+    canChat: (ctx.user.items || []).includes('ai_chat'),
+    canCode: (ctx.user.items || []).includes('ai_code'),
+  },
+}), { auth: true });
+
+route('GET', '/api/admin/ai', (ctx) => ({
+  body: {
+    enabled: !!db.aiConfig.token,
+    model: db.aiConfig.model || 'deepseek-chat',
+    keyTail: db.aiConfig.token ? db.aiConfig.token.slice(-4) : '',
+  },
+}), { auth: true, admin: true });
+
+route('POST', '/api/admin/ai', (ctx) => {
+  const b = ctx.body || {};
+  const token = String(b.token || '').trim();
+  const model = String(b.model || '').trim();
+  if (token) {
+    if (!/^sk-[A-Za-z0-9]{10,}/.test(token)) {
+      return { status: 400, body: { error: '这不像 DeepSeek 的 key，一般以 sk- 开头' } };
+    }
+    db.aiConfig.token = token;
+  }
+  if (model) db.aiConfig.model = model;
+  if (b.clear === true) db.aiConfig.token = '';
+  save();
+  return { body: { ok: true, enabled: !!db.aiConfig.token, model: db.aiConfig.model } };
+}, { auth: true, admin: true });
+
+route('POST', '/api/ai/chat', async (ctx) => {
+  if (!db.aiConfig.token) {
+    return { status: 400, body: { error: '官方还没配置 AI，请让主账号在「我 → AI 设置」里填 DeepSeek 的 key' } };
+  }
+  const items = ctx.user.items || [];
+  if (!items.includes('ai_chat')) {
+    return { status: 403, body: { error: '还没兑换 AI 助手，去商店换一个' } };
+  }
+  const canCode = items.includes('ai_code');
+  const incoming = Array.isArray((ctx.body || {}).messages) ? ctx.body.messages : [];
+  if (!incoming.length) return { status: 400, body: { error: '没有内容' } };
+  const cleaned = incoming.slice(-20).map((m) => ({
+    role: m.role === 'assistant' ? 'assistant' : 'user',
+    content: String(m.content || '').slice(0, 8000),
+  }));
+  const system = canCode
+    ? '你是玄谈 App 里的 AI 助手，用简体中文回答。你既能正常聊天，也能写代码：写代码时给出完整可运行的文件或片段，说明放哪里、怎么跑，不要省略关键部分。'
+    : '你是玄谈 App 里的 AI 助手，用简体中文回答。只做日常聊天和解释，不写代码；如果用户要写代码，告诉他去商店兑换「AI 写代码」。';
+  let res;
+  try {
+    res = await fetch((db.aiConfig.baseUrl || 'https://api.deepseek.com') + '/chat/completions', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer ' + db.aiConfig.token,
+      },
+      body: JSON.stringify({
+        model: db.aiConfig.model || 'deepseek-chat',
+        messages: [{ role: 'system', content: system }, ...cleaned],
+        temperature: 0.7,
+        stream: false,
+      }),
+    });
+  } catch (e) {
+    return { status: 502, body: { error: '连不上 DeepSeek：' + e.message } };
+  }
+  const text = await res.text();
+  let data = null;
+  try { data = JSON.parse(text); } catch (e) { data = null; }
+  if (!res.ok || !data) {
+    const msg = (data && data.error && data.error.message) || ('HTTP ' + res.status);
+    return { status: 502, body: { error: 'DeepSeek 返回错误：' + msg } };
+  }
+  const reply = (((data.choices || [])[0] || {}).message || {}).content || '';
+  return { body: { reply: String(reply).trim(), model: data.model || db.aiConfig.model } };
+}, { auth: true });
+
 // ---------------------------------------------------------------- HTTP
 
 function serveFile(req, res, name) {
@@ -737,7 +1022,7 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
-    const result = found.route.handler(ctx) || {};
+    const result = (await found.route.handler(ctx)) || {};
     sendJson(res, result.status || 200, result.body || {});
   } catch (e) {
     console.error('请求出错：', req.method, url.pathname, e.message);
