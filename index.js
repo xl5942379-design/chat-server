@@ -44,6 +44,7 @@ const db = {
   redpackets: {},
   diskFiles: {},
   diskShares: {},
+  publicBase: '',
   aiConfig: { token: '', model: 'deepseek-chat', baseUrl: 'https://api.deepseek.com' },
 };
 
@@ -1205,10 +1206,22 @@ function shareProblem(s) {
   return '';
 }
 
-function hostBase(req) {
+function derivedBase(req) {
   const host = req.headers['x-forwarded-host'] || req.headers.host || '';
   const proto = String(req.headers['x-forwarded-proto'] || 'http').split(',')[0].trim();
   return host ? proto + '://' + host : '';
+}
+
+/// 生成分享链接用来拼前缀：设了固定域名就用域名，否则用请求里的地址
+function hostBase(req) {
+  return db.publicBase || derivedBase(req);
+}
+
+function normalizeBase(v) {
+  let s = String(v || '').trim().replace(/\/+$/, '');
+  if (!s) return '';
+  if (!/^https?:\/\/[^\s\/]+$/i.test(s)) return null;
+  return s.toLowerCase();
 }
 
 function diskShareView(s, req) {
@@ -1253,6 +1266,31 @@ function readRaw(req, limit) {
     req.on('error', reject);
   });
 }
+
+route('GET', '/api/disk/config', (ctx) => ({
+  body: {
+    publicBase: db.publicBase || '',
+    derived: derivedBase(ctx.req),
+    isAdmin: !!ctx.user.isAdmin,
+    sample: (db.publicBase || derivedBase(ctx.req)) + '/d/abcd1234',
+  },
+}), { auth: true });
+
+route('POST', '/api/disk/config', (ctx) => {
+  const value = normalizeBase((ctx.body || {}).publicBase);
+  if (value === null) {
+    return { status: 400, body: { error: '域名要写成 https://pan.你的域名.com，不要带路径和结尾斜杠' } };
+  }
+  db.publicBase = value;
+  save();
+  return {
+    body: {
+      ok: true,
+      publicBase: value,
+      sample: hostBase(ctx.req) + '/d/abcd1234',
+    },
+  };
+}, { auth: true, admin: true });
 
 route('GET', '/api/disk/files', (ctx) => {
   const list = Object.values(db.diskFiles)
