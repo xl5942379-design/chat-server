@@ -951,6 +951,127 @@ route('POST', '/api/ai/chat', async (ctx) => {
   return { body: { reply: String(reply).trim(), model: data.model || db.aiConfig.model } };
 }, { auth: true });
 
+// ---------------------------------------------------------------- 浏览器代理
+
+const BLOCK_HOSTS = [
+  'localhost', '127.', '0.0.0.0', '10.', '192.168.', '169.254.',
+  '172.16.', '172.17.', '172.18.', '172.19.', '172.2', '172.30.', '172.31.',
+  '[::1]', '::1',
+];
+
+function proxyBlocked(host) {
+  const h = String(host || '').toLowerCase();
+  if (!h) return true;
+  if (h.endsWith('.local') || h.endsWith('.internal')) return true;
+  return BLOCK_HOSTS.some((b) => h.startsWith(b) || h === b);
+}
+
+function proxyEncode(url, token) {
+  return '/api/proxy?t=' + encodeURIComponent(token) + '&url=' + encodeURIComponent(url);
+}
+
+function absolutize(html, base, token) {
+  return html.replace(/(\b(?:href|src|action|poster)\s*=\s*)("([^"]*)"|'([^']*)'|([^\s>]+))/gi,
+    (m, head, quoted, dq, sq, bare) => {
+      let value;
+      let q;
+      if (dq !== undefined) { value = dq; q = '"'; }
+      else if (sq !== undefined) { value = sq; q = "'"; }
+      else { value = bare; q = '"'; }
+      const v = String(value).trim();
+      if (!v || v.startsWith('#') || v.startsWith('data:') || v.startsWith('javascript:') ||
+          v.startsWith('blob:') || v.startsWith('mailto:') || v.startsWith('tel:')) {
+        return m;
+      }
+      let abs;
+      try { abs = new URL(v, base).toString(); } catch (e) { return m; }
+      if (!/^https?:/i.test(abs)) return m;
+      return head + q + proxyEncode(abs, token) + q;
+    });
+}
+route('GET', '/api/proxy', async (ctx) => {
+  const res = ctx.res;
+  const fail = (status, text) => {
+    res.writeHead(status, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+    res.end('<html><body style="font-family:-apple-system;padding:24px;color:#333">' +
+      '<h3 style="margin:0 0 8px">打不开这个页面</h3><p style="color:#666;font-size:14px">' +
+      text + '</p></body></html>');
+    return { raw: true };
+  };
+
+  const token = ctx.query.get('t') || '';
+  if (!db.tokens[token]) return fail(401, '登录已失效，回 App 里重新登录再试');
+
+  const target = String(ctx.query.get('url') || '').trim();
+  if (!target) return fail(400, '没有给地址');
+  let parsed;
+  try { parsed = new URL(target); } catch (e) { return fail(400, '地址不对'); }
+  if (!/^https?:$/.test(parsed.protocol)) return fail(400, '只支持 http / https');
+  if (proxyBlocked(parsed.hostname)) return fail(403, '这个地址不允许访问');
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 25000);
+  let upstream;
+  try {
+    upstream = await fetch(parsed.toString(), {
+      redirect: 'follow',
+      signal: controller.signal,
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1',
+        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/*;q=0.8,*/*;q=0.5',
+        'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+      },
+    });
+  } catch (e) {
+    clearTimeout(timer);
+    return fail(502, e.name === 'AbortError' ? '对方网站太久没响应（25 秒）' : ('连不上对方网站：' + e.message));
+  }
+  clearTimeout(timer);
+
+  const type = (upstream.headers.get('content-type') || 'application/octet-stream').toLowerCase();
+  const isHtml = type.includes('text/html') || type.includes('application/xhtml');
+  const isText = isHtml || type.includes('text/plain') || type.includes('application/json') ||
+    type.includes('text/css') || type.includes('javascript') || type.includes('xml');
+
+  let buf;
+  try {
+    buf = Buffer.from(await upstream.arrayBuffer());
+  } catch (e) {
+    return fail(502, '读取内容失败');
+  }
+  if (buf.length > 40 * 1024 * 1024) return fail(413, '这个文件太大了（超过 40MB）');
+
+  const finalUrl = upstream.url || parsed.toString();
+  if (isHtml) {
+    const html = absolutize(buf.toString('utf8'), finalUrl, token);
+    const out = Buffer.from(html, 'utf8');
+    res.writeHead(upstream.status, {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Content-Length': out.length,
+      'Cache-Control': 'no-store',
+      'Access-Control-Allow-Origin': '*',
+    });
+    res.end(out);
+    return { raw: true };
+  }
+
+  const headers = {
+    'Content-Type': upstream.headers.get('content-type') || 'application/octet-stream',
+    'Content-Length': buf.length,
+    'Cache-Control': 'no-store',
+    'Access-Control-Allow-Origin': '*',
+  };
+  const isImage = type.startsWith('image/');
+  const isMedia = type.startsWith('video/') || type.startsWith('audio/');
+  if (!isText && !isImage && !isMedia) {
+    const name = decodeURIComponent(parsed.pathname.split('/').pop() || 'download');
+    headers['Content-Disposition'] = 'attachment; filename="' + name.replace(/["\\]/g, '') + '"';
+  }
+  res.writeHead(upstream.status, headers);
+  res.end(buf);
+  return { raw: true };
+}, { auth: false });
+
 // ---------------------------------------------------------------- HTTP
 
 function serveFile(req, res, name) {
@@ -1023,6 +1144,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     const result = (await found.route.handler(ctx)) || {};
+    if (result.raw) return;
     sendJson(res, result.status || 200, result.body || {});
   } catch (e) {
     console.error('请求出错：', req.method, url.pathname, e.message);
