@@ -20,8 +20,10 @@ const PORT = Number(process.env.PORT || 3000);
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 const DATA_FILE = path.join(DATA_DIR, 'data.json');
 const FILES_DIR = path.join(DATA_DIR, 'files');
+const DISK_DIR = path.join(DATA_DIR, 'disk');                   // 网盘文件不对外直接暴露
 
 fs.mkdirSync(FILES_DIR, { recursive: true });
+fs.mkdirSync(DISK_DIR, { recursive: true });
 
 // 体积上限（可用环境变量调，默认已经放得很宽）
 const MB = 1024 * 1024;
@@ -29,6 +31,7 @@ const MAX_BODY = Number(process.env.MAX_BODY_MB || 160) * MB;   // 整个请求�
 const MAX_IMAGE = Number(process.env.MAX_IMAGE_MB || 25) * MB;  // 聊天图片
 const MAX_AVATAR = Number(process.env.MAX_AVATAR_MB || 6) * MB; // 头像
 const MAX_FILE = Number(process.env.MAX_FILE_MB || 100) * MB;   // 普通文件
+const MAX_DISK = Number(process.env.MAX_DISK_MB || 100) * MB;   // 网盘单文件
 
 // ---------------------------------------------------------------- 数据
 
@@ -39,6 +42,8 @@ const db = {
   tokens: {},
   captchas: {},
   redpackets: {},
+  diskFiles: {},
+  diskShares: {},
   aiConfig: { token: '', model: 'deepseek-chat', baseUrl: 'https://api.deepseek.com' },
 };
 
@@ -46,7 +51,7 @@ function load() {
   try {
     if (!fs.existsSync(DATA_FILE)) return;
     const raw = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'));
-    ['users', 'conversations', 'messages', 'tokens', 'captchas', 'redpackets'].forEach((k) => {
+    ['users', 'conversations', 'messages', 'tokens', 'captchas', 'redpackets', 'diskFiles', 'diskShares'].forEach((k) => {
       if (raw[k]) db[k] = raw[k];
     });
   } catch (e) {
@@ -370,6 +375,7 @@ function route(method, pattern, handler, opts) {
     handler,
     auth: (opts && opts.auth) || false,
     admin: (opts && opts.admin) || false,
+    binary: (opts && opts.binary) || false,
   });
 }
 
@@ -1141,6 +1147,422 @@ route('GET', '/api/proxy', async (ctx) => {
   return { raw: true };
 }, { auth: false });
 
+// ---------------------------------------------------------------- 网盘
+
+const DISK_ALPHABET = 'abcdefghijkmnpqrstuvwxyz23456789';
+const shareTokens = new Map();   // 下载票据：token -> { code, exp, counted }
+
+const diskCode = (len) => {
+  const buf = crypto.randomBytes(len);
+  let out = '';
+  for (let i = 0; i < len; i++) out += DISK_ALPHABET[buf[i] % DISK_ALPHABET.length];
+  return out;
+};
+
+function safeName(name) {
+  let s = String(name || '').replace(/[\\/]/g, '_').replace(/[\r\n\t]/g, ' ').trim();
+  if (!s) s = '未命名文件';
+  if (s.length > 120) s = s.slice(0, 120);
+  return s;
+}
+
+function fmtSize(n) {
+  if (n < 1024) return n + ' B';
+  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+  if (n < 1024 * 1024 * 1024) return (n / 1024 / 1024).toFixed(1) + ' MB';
+  return (n / 1024 / 1024 / 1024).toFixed(2) + ' GB';
+}
+
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => (
+  { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]
+));
+
+function sameSecret(a, b) {
+  const x = Buffer.from(String(a));
+  const y = Buffer.from(String(b));
+  if (x.length !== y.length) return false;
+  return crypto.timingSafeEqual(x, y);
+}
+
+function diskFileView(f) {
+  if (!f) return null;
+  return {
+    id: f.id, name: f.name, size: f.size, sizeText: fmtSize(f.size),
+    mime: f.mime || 'application/octet-stream', createdAt: f.createdAt,
+  };
+}
+
+function shareByCode(code) {
+  const key = String(code || '').toLowerCase();
+  return Object.values(db.diskShares).find((s) => s.code === key) || null;
+}
+
+function shareProblem(s) {
+  if (!s || s.revoked) return '这个分享已经取消了';
+  if (s.exp && s.exp < now()) return '这个分享已经过期了';
+  if (s.maxDownloads && (s.downloads || 0) >= s.maxDownloads) return '这个分享的下载次数用完了';
+  if (!db.diskFiles[s.fileId]) return '文件已经被删除了';
+  return '';
+}
+
+function hostBase(req) {
+  const host = req.headers['x-forwarded-host'] || req.headers.host || '';
+  const proto = String(req.headers['x-forwarded-proto'] || 'http').split(',')[0].trim();
+  return host ? proto + '://' + host : '';
+}
+
+function diskShareView(s, req) {
+  const f = db.diskFiles[s.fileId];
+  const problem = shareProblem(s);
+  return {
+    id: s.id, code: s.code, fileId: s.fileId,
+    fileName: f ? f.name : '（文件已删除）',
+    size: f ? f.size : 0, sizeText: f ? fmtSize(f.size) : '0 B',
+    key: s.key,
+    exp: s.exp || 0,
+    expText: s.exp ? new Date(s.exp).toISOString().slice(0, 10) : '永久有效',
+    maxDownloads: s.maxDownloads || 0,
+    downloads: s.downloads || 0,
+    createdAt: s.createdAt,
+    link: hostBase(req) + '/d/' + s.code,
+    active: !problem,
+    problem,
+  };
+}
+
+function newShareToken(code) {
+  const token = crypto.randomBytes(20).toString('hex');
+  shareTokens.set(token, { code, exp: now() + 30 * 60 * 1000, counted: false });
+  if (shareTokens.size > 500) {
+    const t = now();
+    shareTokens.forEach((v, k) => { if (v.exp < t) shareTokens.delete(k); });
+  }
+  return token;
+}
+
+function readRaw(req, limit) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on('data', (c) => {
+      size += c.length;
+      if (size > limit) { reject(new Error('too large')); req.destroy(); return; }
+      chunks.push(c);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
+}
+
+route('GET', '/api/disk/files', (ctx) => {
+  const list = Object.values(db.diskFiles)
+    .filter((f) => f.ownerId === ctx.user.id)
+    .sort((a, b) => b.createdAt - a.createdAt)
+    .map((f) => {
+      const view = diskFileView(f);
+      const share = Object.values(db.diskShares).find((s) => s.fileId === f.id && !shareProblem(s));
+      view.shareCode = share ? share.code : '';
+      return view;
+    });
+  const used = list.reduce((n, f) => n + f.size, 0);
+  return { body: { files: list, count: list.length, used, usedText: fmtSize(used) } };
+}, { auth: true });
+
+route('POST', '/api/disk/upload', (ctx) => {
+  if (limited('diskupload:' + ctx.user.id, 60, 10 * 60 * 1000)) {
+    return { status: 429, body: { error: '上传太频繁，等一会儿再试' } };
+  }
+  const buf = ctx.body;
+  if (!Buffer.isBuffer(buf) || !buf.length) {
+    return { status: 400, body: { error: '没有收到文件内容' } };
+  }
+  if (buf.length > MAX_DISK) {
+    return { status: 400, body: { error: '单个文件最大 ' + Math.round(MAX_DISK / MB) + ' MB' } };
+  }
+  const name = safeName(ctx.query.get('name'));
+  const mime = String(ctx.query.get('mime') || 'application/octet-stream').slice(0, 120);
+  const stored = uid() + extFor(mime, name);
+  fs.writeFileSync(path.join(DISK_DIR, stored), buf);
+  const file = {
+    id: uid(), ownerId: ctx.user.id, name, size: buf.length,
+    mime, stored, createdAt: now(),
+  };
+  db.diskFiles[file.id] = file;
+  save();
+  return { body: diskFileView(file) };
+}, { auth: true, binary: true });
+
+route('DELETE', '/api/disk/files/:id', (ctx) => {
+  const file = db.diskFiles[ctx.params.id];
+  if (!file || file.ownerId !== ctx.user.id) {
+    return { status: 404, body: { error: '文件不存在' } };
+  }
+  Object.values(db.diskShares).forEach((s) => {
+    if (s.fileId === file.id) s.revoked = true;
+  });
+  try { fs.unlinkSync(path.join(DISK_DIR, file.stored)); } catch (e) { /* 文件已经不在 */ }
+  delete db.diskFiles[file.id];
+  save();
+  return { body: { ok: true } };
+}, { auth: true });
+
+route('GET', '/api/disk/files/:id/download', (ctx) => {
+  const file = db.diskFiles[ctx.params.id];
+  if (!file || file.ownerId !== ctx.user.id) {
+    return { status: 404, body: { error: '文件不存在' } };
+  }
+  const filePath = path.join(DISK_DIR, file.stored);
+  if (!filePath.startsWith(DISK_DIR) || !fs.existsSync(filePath)) {
+    return { status: 404, body: { error: '文件已经不在了' } };
+  }
+  const stat = fs.statSync(filePath);
+  ctx.res.writeHead(200, {
+    'Content-Type': file.mime || 'application/octet-stream',
+    'Content-Length': stat.size,
+    'Content-Disposition': "attachment; filename=\"download\"; filename*=UTF-8''" +
+      encodeURIComponent(file.name),
+    'Cache-Control': 'no-store',
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Expose-Headers': 'Content-Disposition, Content-Length',
+  });
+  fs.createReadStream(filePath).pipe(ctx.res);
+  return { raw: true };
+}, { auth: true });
+
+route('POST', '/api/disk/files/:id/share', (ctx) => {
+  const file = db.diskFiles[ctx.params.id];
+  if (!file || file.ownerId !== ctx.user.id) {
+    return { status: 404, body: { error: '文件不存在' } };
+  }
+  const b = ctx.body || {};
+  const key = String(b.key || '').trim();
+  if (key.length < 4 || key.length > 32) {
+    return { status: 400, body: { error: '卡密要 4-32 位' } };
+  }
+  if (/\s/.test(key)) {
+    return { status: 400, body: { error: '卡密里不要有空格' } };
+  }
+  const days = Math.max(0, Math.min(365, Number(b.days) || 0));
+  const maxDownloads = Math.max(0, Math.min(100000, Number(b.maxDownloads) || 0));
+
+  // 一个文件同时只保留一个有效分享，重新生成会让旧链接失效
+  Object.values(db.diskShares).forEach((s) => {
+    if (s.fileId === file.id) s.revoked = true;
+  });
+  const share = {
+    id: uid(), code: diskCode(8), fileId: file.id, ownerId: ctx.user.id,
+    key, exp: days ? now() + days * 86400000 : 0,
+    maxDownloads, downloads: 0, createdAt: now(), revoked: false,
+  };
+  db.diskShares[share.id] = share;
+  save();
+  return { body: diskShareView(share, ctx.req) };
+}, { auth: true });
+
+route('GET', '/api/disk/shares', (ctx) => {
+  const list = Object.values(db.diskShares)
+    .filter((s) => s.ownerId === ctx.user.id)
+    .sort((a, b) => b.createdAt - a.createdAt)
+    .map((s) => diskShareView(s, ctx.req));
+  return { body: { shares: list } };
+}, { auth: true });
+
+route('DELETE', '/api/disk/shares/:id', (ctx) => {
+  const share = db.diskShares[ctx.params.id];
+  if (!share || share.ownerId !== ctx.user.id) {
+    return { status: 404, body: { error: '分享不存在' } };
+  }
+  share.revoked = true;
+  save();
+  return { body: { ok: true } };
+}, { auth: true });
+
+route('GET', '/api/disk/share/:code', (ctx) => {
+  const share = shareByCode(ctx.params.code);
+  const problem = shareProblem(share);
+  const file = share ? db.diskFiles[share.fileId] : null;
+  const owner = share ? db.users[share.ownerId] : null;
+  return {
+    body: {
+      ok: !problem,
+      problem,
+      code: share ? share.code : '',
+      fileName: file ? file.name : '',
+      size: file ? file.size : 0,
+      sizeText: file ? fmtSize(file.size) : '0 B',
+      owner: owner ? (owner.nickname || owner.username) : '',
+      expiresAt: share ? (share.exp || 0) : 0,
+      remaining: share && share.maxDownloads
+        ? Math.max(0, share.maxDownloads - (share.downloads || 0))
+        : -1,
+    },
+  };
+});
+
+route('POST', '/api/disk/share/:code/open', (ctx) => {
+  if (limited('diskopen:' + ctx.ip, 40, 60 * 1000)) {
+    return { status: 429, body: { error: '试得太频繁了，等一分钟' } };
+  }
+  const share = shareByCode(ctx.params.code);
+  const problem = shareProblem(share);
+  if (problem) return { status: 400, body: { error: problem } };
+
+  if (limited('diskkey:' + share.code + ':' + ctx.ip, 10, 10 * 60 * 1000)) {
+    return { status: 429, body: { error: '卡密错太多次了，过十分钟再试' } };
+  }
+  const key = String((ctx.body || {}).key || '').trim();
+  if (!sameSecret(key, share.key)) {
+    return { status: 400, body: { error: '卡密不对' } };
+  }
+  const file = db.diskFiles[share.fileId];
+  const token = newShareToken(share.code);
+  return {
+    body: {
+      ok: true,
+      fileName: file.name,
+      size: file.size,
+      sizeText: fmtSize(file.size),
+      url: hostBase(ctx.req) + '/api/disk/s/' + share.code + '/file?t=' + token,
+      path: '/api/disk/s/' + share.code + '/file?t=' + token,
+    },
+  };
+});
+
+route('GET', '/api/disk/s/:code/file', (ctx) => {
+  const token = String(ctx.query.get('t') || '');
+  const rec = shareTokens.get(token);
+  if (!rec || rec.exp < now() || rec.code !== String(ctx.params.code || '').toLowerCase()) {
+    return { status: 403, body: { error: '下载链接已失效，请重新输入卡密' } };
+  }
+  const share = shareByCode(ctx.params.code);
+  const problem = shareProblem(share);
+  if (problem) return { status: 403, body: { error: problem } };
+
+  const file = db.diskFiles[share.fileId];
+  const filePath = path.join(DISK_DIR, file.stored);
+  if (!filePath.startsWith(DISK_DIR) || !fs.existsSync(filePath)) {
+    return { status: 404, body: { error: '文件已经不在了' } };
+  }
+
+  if (!rec.counted) {
+    rec.counted = true;
+    share.downloads = (share.downloads || 0) + 1;
+    save();
+  }
+
+  const stat = fs.statSync(filePath);
+  ctx.res.writeHead(200, {
+    'Content-Type': file.mime || 'application/octet-stream',
+    'Content-Length': stat.size,
+    'Content-Disposition': "attachment; filename=\"download\"; filename*=UTF-8''" +
+      encodeURIComponent(file.name),
+    'Cache-Control': 'no-store',
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Expose-Headers': 'Content-Disposition, Content-Length',
+  });
+  fs.createReadStream(filePath).pipe(ctx.res);
+  return { raw: true };
+});
+
+function sharePageHtml(share, file, error) {
+  const problem = shareProblem(share);
+  const ready = !problem;
+  const owner = share ? db.users[share.ownerId] : null;
+  const rows = ready ? `
+      <div class="row"><span>文件</span><b>${esc(file.name)}</b></div>
+      <div class="row"><span>大小</span><b>${esc(fmtSize(file.size))}</b></div>
+      <div class="row"><span>分享者</span><b>${esc(owner ? (owner.nickname || owner.username) : '未知')}</b></div>
+      <div class="row"><span>有效期</span><b>${share.exp ? esc(new Date(share.exp).toISOString().slice(0, 10)) : '永久有效'}</b></div>
+      ${share.maxDownloads ? `<div class="row"><span>剩余次数</span><b>${Math.max(0, share.maxDownloads - (share.downloads || 0))}</b></div>` : ''}
+    ` : '';
+
+  return `<!doctype html>
+<html lang="zh-CN"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>盘古网盘 · 提取文件</title>
+<style>
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  body { margin:0; min-height:100vh; background:#0b0a09; color:#f2ede3;
+    font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",system-ui,sans-serif;
+    display:flex; align-items:center; justify-content:center; padding:24px 18px; }
+  .card { width:100%; max-width:420px; background:#151310; border:1px solid #2a2620;
+    border-radius:18px; padding:24px 20px; box-shadow:0 24px 60px rgba(0,0,0,.6); }
+  .brand { font-size:20px; font-weight:700; letter-spacing:2px;
+    background:linear-gradient(180deg,#e8c477,#a8823a); -webkit-background-clip:text;
+    background-clip:text; color:transparent; }
+  .sub { color:#8c8478; font-size:12px; margin-top:4px; }
+  .rows { margin:18px 0 6px; border-top:1px solid #26221c; }
+  .row { display:flex; justify-content:space-between; gap:12px; padding:11px 0;
+    border-bottom:1px solid #26221c; font-size:14px; }
+  .row span { color:#8c8478; flex:none; }
+  .row b { font-weight:500; text-align:right; word-break:break-all; }
+  input { width:100%; margin-top:16px; padding:14px 14px; font-size:16px; color:#f2ede3;
+    background:#0f0d0b; border:1px solid #332d24; border-radius:12px; outline:none; }
+  input:focus { border-color:#c9a24d; }
+  button { width:100%; margin-top:14px; padding:15px; font-size:16px; font-weight:600;
+    color:#191410; background:linear-gradient(180deg,#eccd8b,#c9a24d); border:0;
+    border-radius:12px; }
+  button:active { opacity:.85; }
+  .err { margin-top:14px; padding:11px 13px; border-radius:10px; font-size:13px;
+    color:#f0b4ae; background:rgba(180,60,50,.12); border:1px solid rgba(180,60,50,.3); }
+  .foot { margin-top:18px; text-align:center; color:#5f594f; font-size:11px; letter-spacing:1px; }
+</style></head>
+<body><div class="card">
+  <div class="brand">盘古网盘</div>
+  <div class="sub">输入分享者给你的卡密，提取文件</div>
+  <div class="rows">${ready ? rows : ''}</div>
+  ${ready
+    ? `<form method="post">
+         <input name="key" placeholder="请输入卡密" autocomplete="off" autocapitalize="off"
+                spellcheck="false" autofocus>
+         <button type="submit">提取并下载</button>
+       </form>`
+    : `<div class="err">${esc(problem)}</div>`}
+  ${error ? `<div class="err">${esc(error)}</div>` : ''}
+  <div class="foot">PANGU DRIVE</div>
+</div></body></html>`;
+}
+
+async function handleSharePage(req, res, url) {
+  const raw = url.pathname.replace(/^\/d\//, '').replace(/\/+$/, '');
+  const code = decodeURIComponent(raw).toLowerCase();
+  let share = shareByCode(code);
+  const file = share ? db.diskFiles[share.fileId] : null;
+  let error = '';
+
+  if (req.method === 'POST') {
+    let body = null;
+    try { body = (await readRaw(req, 16 * 1024)).toString('utf8'); } catch (e) { body = ''; }
+    const params = new URLSearchParams(body || '');
+    const key = String(params.get('key') || '').trim();
+
+    if (limited('diskpage:' + code + ':' + clientIp(req), 20, 10 * 60 * 1000)) {
+      error = '试得太频繁了，过十分钟再试';
+    } else if (shareProblem(share)) {
+      error = '';
+    } else if (!sameSecret(key, share.key)) {
+      error = '卡密不对，检查一下大小写';
+    } else {
+      const token = newShareToken(share.code);
+      res.writeHead(302, {
+        Location: '/api/disk/s/' + share.code + '/file?t=' + token,
+        'Cache-Control': 'no-store',
+      });
+      res.end();
+      return;
+    }
+  }
+
+  const html = Buffer.from(sharePageHtml(share, file, error), 'utf8');
+  res.writeHead(200, {
+    'Content-Type': 'text/html; charset=utf-8',
+    'Content-Length': html.length,
+    'Cache-Control': 'no-store',
+  });
+  res.end(html);
+}
+
 // ---------------------------------------------------------------- HTTP
 
 function serveFile(req, res, name) {
@@ -1172,10 +1594,19 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(204, {
       'Access-Control-Allow-Origin': '*',
       'Access-Control-Allow-Headers': 'Content-Type,Authorization',
-      'Access-Control-Allow-Methods': 'GET,POST,PATCH,OPTIONS',
+      'Access-Control-Allow-Methods': 'GET,POST,PATCH,DELETE,OPTIONS',
+      'Access-Control-Allow-Headers': 'Content-Type,Authorization,Content-Disposition',
     });
     res.end();
     return;
+  }
+
+  // 分享页（浏览器打开链接就能输卡密）
+  if (url.pathname === '/d' || url.pathname.startsWith('/d/')) {
+    if (req.method === 'GET' || req.method === 'POST') {
+      await handleSharePage(req, res, url);
+      return;
+    }
   }
 
   // 静态文件
@@ -1196,7 +1627,13 @@ const server = http.createServer(async (req, res) => {
   };
 
   try {
-    if (req.method !== 'GET') ctx.body = await readBody(req);
+    if (req.method !== 'GET') {
+      if (found.route.binary) {
+        ctx.body = await readRaw(req, MAX_BODY);
+      } else {
+        ctx.body = await readBody(req);
+      }
+    }
 
     if (found.route.auth) {
       const header = req.headers.authorization || '';
